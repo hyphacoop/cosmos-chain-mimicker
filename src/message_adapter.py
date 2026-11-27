@@ -1,18 +1,23 @@
 """
-Converts messages according to the config parameters.
+Converts leader message types into follower messages according to the config parameters.
 """
 
+import copy
 import logging
 import random
-from src import utils_cli, utils_tx
+
+from src import utils_tx
+from src.chain_client import StakingState
 
 
 class MessageAdapter():
     """
-    Assembles messages based on their type
+    Assembles messages based on their type.
+
+    Chain lookups are cached per block; call begin_block() before processing a new block.
     """
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, chain, signer_addresses: list):
         self.dispatch_table = {
             '/cosmos.bank.v1beta1.MsgSend': self.handle_send,
             '/cosmos.bank.v1beta1.MsgMultiSend': self.handle_multisend,
@@ -24,246 +29,192 @@ class MessageAdapter():
             '/cosmos.gov.v1.MsgVote': self.handle_vote,
             '/cosmwasm.wasm.v1.MsgExecuteContract': self.handle_wasm_execute,
             '/cosmos.authz.v1beta1.MsgExec': self.handle_authz_exec,
-            '/gaia.liquid.v1beta1.MsgTokenizeShare': self.handle_liquid_tokenize,
-            '/gaia.liquid.v1beta1.MsgRedeemTokensForShares': self.handle_liquid_redeem,
-            '/ibc.applications.transfer.v1.MsgTransfer': self.handle_ibc_transfer
+            '/ibc.applications.transfer.v1.MsgTransfer': self.handle_ibc_transfer,
         }
         self.config = config
-        self.signer = ''
+        self.denom = config['follower']['denom']
+        self.chain = chain
+        self.signer_addresses = list(signer_addresses)
+        self._cache = {}
+        self._staking = {}
 
-    def set_signer(self, new_signer: str):
-        """
-        Sets the signing account
-        """
-        self.signer = new_signer
+    # Per-block caches
 
-    def get_validator_addresses(self, url_rpc: str, amount: int = 1):
+    def begin_block(self):
         """
-        Return amount of validator addresses requested
+        Clears cached chain lookups.
         """
-        addresses = []
-        validators = utils_cli.staking_validators_bonded(
-            url_rpc, binary=self.config['follower']['binary'])
-        while len(addresses) < amount:
-            val = random.choice(validators)
-            addresses.append(val['operator_address'])
-            validators.remove(val)
-        return addresses
+        self._cache = {}
+        self._staking = {}
 
-    def handle_send(self):
-        """
-        bank send
-        """
-        return utils_tx.send_message_json(
-            sender=self.signer,
-            recipient=random.choice(self.config['follower']['signers']),
-            amount=1,
-            denom=self.config['follower']['denom']
-        )
+    def _cached(self, key, fetch):
+        if key not in self._cache:
+            self._cache[key] = fetch()
+        return self._cache[key]
 
-    def handle_multisend(self):
+    def bonded_validators(self) -> list:
         """
-        bank multi-send
+        Bonded validator operator addresses (cached per block).
         """
-        return utils_tx.multisend_message_json(
-            sender=self.signer,
-            recipients=self.config['follower']['signers'],
-            amount=1,
-            denom=self.config['follower']['denom']
-        )
+        return self._cached('validators', self.chain.bonded_validators)
 
-    def handle_delegate(self):
+    def max_entries(self) -> int:
         """
-        staking delegate
+        Staking max_entries param, used as the per-account cap (cached per block).
         """
-        val = self.get_validator_addresses(
-            self.config['follower']['rpc'])[0]
-        return utils_tx.delegate_message_json(
-            del_addr=self.signer,
-            val_addr=val,
-            amount=5,
-            denom=self.config['follower']['denom']
-        )
+        return self._cached('max_entries', self.chain.max_entries)
 
-    def handle_redelegate(self):
+    def voting_proposals(self) -> list:
         """
-        staking redelegate
+        Proposal ids in voting period (cached per block).
         """
-        max_entries = int(utils_cli.staking_params(
-            self.config['follower']['rpc'],
-            binary=self.config['follower']['binary'])['max_entries'])
-        vals = self.get_validator_addresses(
-            self.config['follower']['rpc'], amount=2)
-        src = vals[0]
-        dst = vals[1]
-        if not utils_cli.staking_delegation(
-                self.config['follower']['rpc'],
-                self.signer,
-                src,
-                binary=self.config['follower']['binary']):
+        return self._cached('proposals', self.chain.voting_proposals)
+
+    def staking_state(self, address: str) -> StakingState:
+        """
+        Staking state of an address (cached per block, updated on commit).
+        """
+        if address not in self._staking:
+            self._staking[address] = self.chain.staking_state(address)
+        return self._staking[address]
+
+    # Building
+
+    def supported(self, type_urls: list) -> list:
+        """
+        Returns the message types that have a handler.
+        """
+        return [url for url in type_urls if url in self.dispatch_table]
+
+    def build(self, type_urls: list, signer: str):
+        """
+        Builds the messages for a transaction signed by signer.
+        Returns (messages, staking_state). The staking state is a working copy
+        reflecting the built messages; pass it to commit() if the tx is used.
+        """
+        state = copy.deepcopy(self.staking_state(signer))
+        msgs = []
+        for url in self.supported(type_urls):
+            msg = self.dispatch_table[url](signer, state)
+            if msg is not None:
+                msgs.append(msg)
+        return msgs, state
+
+    def commit(self, signer: str, state: StakingState):
+        """
+        Records the staking state produced by a broadcast transaction.
+        """
+        self._staking[signer] = state
+
+    # Handlers: each takes the signer address and its working staking state,
+    # and returns a message or None when it cannot be built for this signer.
+
+    def handle_send(self, signer: str, _state: StakingState):
+        """
+        bank send to another configured signer
+        """
+        recipients = [
+            addr for addr in self.signer_addresses if addr != signer] or [signer]
+        return utils_tx.send_msg(signer, random.choice(recipients), 1, self.denom)
+
+    def handle_multisend(self, signer: str, _state: StakingState):
+        """
+        bank multi-send to all configured signers
+        """
+        return utils_tx.multisend_msg(signer, self.signer_addresses, 1, self.denom)
+
+    def handle_delegate(self, signer: str, state: StakingState):
+        """
+        staking delegate to a random bonded validator
+        """
+        validators = self.bonded_validators()
+        if not validators:
             return None
-        redels = utils_cli.staking_redelegations(
-            self.config['follower']['rpc'],
-            self.signer,
-            src=src,
-            dst=dst,
-            binary=self.config['follower']['binary'])
-        if not redels:
-            return None
-        if 'entries' in redels and len(redels['entries']) >= max_entries:
-            return None
-        return utils_tx.redelegate_message_json(
-            del_addr=self.signer,
-            src_addr=src,
-            dst_addr=dst,
-            amount=1,
-            denom=self.config['follower']['denom']
-        )
+        val = random.choice(validators)
+        if val not in state.delegations:
+            state.delegations.append(val)
+        return utils_tx.delegate_msg(signer, val, 5, self.denom)
 
-    def handle_undelegate(self):
+    def handle_redelegate(self, signer: str, state: StakingState):
         """
-        staking unbond
+        staking redelegate from an existing delegation, subject to the max_entries cap
         """
-        max_entries = int(utils_cli.staking_params(
-            self.config['follower']['rpc'],
-            binary=self.config['follower']['binary'])['max_entries'])
-        val = self.get_validator_addresses(
-            self.config['follower']['rpc'])[0]
-        if not utils_cli.staking_delegation(
-                self.config['follower']['rpc'],
-                self.signer,
-                val,
-                binary=self.config['follower']['binary']):
+        if state.pending_entries >= self.max_entries():
             return None
-        unbondings = utils_cli.staking_unbonding(
-            self.config['follower']['rpc'],
-            self.signer,
-            val,
-            binary=self.config['follower']['binary']
-        )
-        if 'entries' in unbondings and len(unbondings['entries']) >= max_entries:
+        # A validator that received a redelegation can't be redelegated from until it matures.
+        sources = [
+            val for val in state.delegations if val not in state.redelegation_dsts]
+        if not sources:
             return None
-        return utils_tx.undelegate_message_json(
-            del_addr=self.signer,
-            val_addr=val,
-            amount=1,
-            denom=self.config['follower']['denom']
-        )
+        src = random.choice(sources)
+        destinations = [val for val in self.bonded_validators() if val != src]
+        if not destinations:
+            return None
+        dst = random.choice(destinations)
+        state.pending_entries += 1
+        state.redelegation_dsts.add(dst)
+        if dst not in state.delegations:
+            state.delegations.append(dst)
+        return utils_tx.redelegate_msg(signer, src, dst, 1, self.denom)
 
-    def handle_withdraw_reward(self):
+    def handle_undelegate(self, signer: str, state: StakingState):
         """
-        distribution withdraw-rewards
+        staking unbond from an existing delegation, subject to the max_entries cap
         """
-        val = self.get_validator_addresses(
-            self.config['follower']['rpc'])[0]
-        if not utils_cli.staking_delegation(
-                self.config['follower']['rpc'],
-                self.signer,
-                val,
-                binary=self.config['follower']['binary']):
+        if state.pending_entries >= self.max_entries() or not state.delegations:
             return None
-        return utils_tx.withdraw_reward_message_json(
-            del_addr=self.signer,
-            val_addr=val
-        )
+        val = random.choice(state.delegations)
+        state.pending_entries += 1
+        return utils_tx.undelegate_msg(signer, val, 1, self.denom)
 
-    def handle_vote(self):
+    def handle_withdraw_reward(self, signer: str, state: StakingState):
         """
-        gov vote
+        distribution withdraw-rewards from an existing delegation
         """
-        proposals = utils_cli.gov_proposals(
-            url_rpc=self.config['follower']['rpc'],
-            status='voting-period',
-            binary=self.config['follower']['binary']
-        )
+        if not state.delegations:
+            return None
+        return utils_tx.withdraw_reward_msg(signer, random.choice(state.delegations))
+
+    def handle_vote(self, signer: str, _state: StakingState):
+        """
+        gov vote yes on a proposal in voting period
+        """
+        proposals = self.voting_proposals()
         if not proposals:
-            logging.info(
-                '/cosmos.gov.v1beta1.MsgVote skipped: no proposals in voting period.')
+            logging.info('MsgVote skipped: no proposals in voting period.')
             return None
-        logging.info('Proposals in voting period: %s', proposals)
-        return utils_tx.vote_message_json(
-            voter=self.signer,
-            proposal=proposals[0]['id']
-        )
+        return utils_tx.vote_msg(signer, random.choice(proposals))
 
-    def handle_wasm_execute(self):
+    def handle_wasm_execute(self, signer: str, _state: StakingState):
         """
-        wasm execute
+        wasm execute of the configured contract command
         """
-        return utils_tx.wasm_execute_message_json(
-            sender=self.signer,
-            contract=self.config['wasm']['contract'],
-            msg=self.config['wasm']['command'],
-            funds=[]
-        )
-
-    def handle_authz_exec(self):
-        """
-        authz exec
-        """
-        vals = self.get_validator_addresses(
-            self.config['follower']['rpc'], random.randint(1, 5))
-        return utils_tx.authz_exec_message_json(
-            grantee=self.signer,
-            msgs=[utils_tx.withdraw_reward_message_json(
-                self.config['authz'][self.signer], val_addr) for val_addr in vals]
-        )
-
-    def handle_liquid_tokenize(self):
-        """
-        liquid tokenize-share
-        """
-        val = self.get_validator_addresses(
-            self.config['follower']['rpc'])[0]
-        if not utils_cli.staking_delegation(
-                self.config['follower']['rpc'],
-                self.signer,
-                val,
-                binary=self.config['follower']['binary']):
+        wasm = self.config.get('wasm', {})
+        if not wasm.get('contract') or not wasm.get('command'):
             return None
-        return utils_tx.liquid_tokenize_message_json(
-            delegator=self.signer,
-            validator=val,
-            owner=self.signer,
-            amount=2
-        )
+        return utils_tx.wasm_execute_msg(signer, wasm['contract'], wasm['command'])
 
-    def handle_liquid_redeem(self):
+    def handle_authz_exec(self, signer: str, _state: StakingState):
         """
-        liquid redeem-tokens
+        authz exec of withdraw-rewards on behalf of the signer's configured granter
         """
-        for balance in utils_cli.bank_balances(
-                url_rpc=self.config['follower']['rpc'],
-                wallet=self.signer,
-                binary=self.config['follower']['binary']):
-            if 'cosmosvaloper' in balance['denom']:
-                return utils_tx.liquid_redeem_message_json(
-                    delegator=self.signer,
-                    denom=balance['denom'],
-                    amount=balance['amount']
-                )
-        return None
-
-    def handle_ibc_transfer(self):
-        """
-        ibc-transfer transfer
-        """
-        ibc_recipient = {
-            'receiver': self.config['ibc']['recipient'],
-            'channel': self.config['ibc']['channel']
-        }
-        return utils_tx.ibc_transfer_message_json(
-            sender=self.signer,
-            recipient=ibc_recipient,
-            amount=1,
-            denom=self.config['follower']['denom']
-        )
-
-    def adapt(self, message):
-        """
-        Handler dispatch
-        """
-        handler = self.dispatch_table.get(message)
-        if not handler:
+        granter = self.config.get('authz', {}).get(signer)
+        if not granter:
             return None
-        return handler()
+        delegations = self.staking_state(granter).delegations
+        if not delegations:
+            return None
+        vals = random.sample(delegations, random.randint(
+            1, min(5, len(delegations))))
+        return utils_tx.authz_exec_msg(
+            signer, [utils_tx.withdraw_reward_msg(granter, val) for val in vals])
+
+    def handle_ibc_transfer(self, signer: str, _state: StakingState):
+        """
+        ibc-transfer transfer to the configured recipient
+        """
+        ibc = self.config.get('ibc', {})
+        if not ibc.get('recipient') or not ibc.get('channel'):
+            return None
+        return utils_tx.ibc_transfer_msg(
+            signer, ibc['recipient'], ibc['channel'], 1, self.denom)
