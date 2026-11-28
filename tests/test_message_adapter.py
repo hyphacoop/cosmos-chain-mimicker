@@ -24,9 +24,11 @@ class FakeChain:
             GRANTER: StakingState(delegations=[VALS[0]]),
         }
         self._max_entries = max_entries
+        self.calls = []
 
     def bonded_validators(self):
         """All validators are bonded."""
+        self.calls.append('validators')
         return list(VALS)
 
     def max_entries(self):
@@ -35,6 +37,7 @@ class FakeChain:
 
     def staking_state(self, address):
         """Staking state for an address."""
+        self.calls.append(('staking', address))
         return self.states.get(address, StakingState())
 
     def voting_proposals(self):
@@ -47,7 +50,7 @@ def make_adapter(chain, config_extra=None):
     config = {'follower': {'denom': 'uatom'},
               'authz': {}, 'ibc': {}, 'wasm': {}}
     config.update(config_extra or {})
-    return MessageAdapter(config, chain, [SIGNER])
+    return MessageAdapter(config, chain, [SIGNER], chain.max_entries())
 
 
 @pytest.mark.parametrize('msg_type', [UNDELEGATE, REDELEGATE])
@@ -64,7 +67,7 @@ def test_below_cap_allows_staking_msgs(msg_type):
     adapter = make_adapter(FakeChain(unbondings=4, redelegations=2))
     msgs, state = adapter.build([msg_type], SIGNER)
     assert len(msgs) == 1
-    assert state.pending_entries == 7
+    assert state.staking.pending_entries == 7
 
 
 def test_cap_applies_within_a_tx_and_after_commit():
@@ -107,3 +110,34 @@ def test_unsupported_types_are_ignored():
     """Liquid staking and unknown types have no handler."""
     adapter = make_adapter(FakeChain())
     assert not adapter.supported(['/gaia.liquid.v1beta1.MsgTokenizeShares'])
+
+
+def test_non_staking_msgs_make_no_staking_queries():
+    """Bank and gov messages never fetch staking state or validators."""
+    chain = FakeChain()
+    adapter = make_adapter(chain)
+    msgs, ctx = adapter.build(['/cosmos.bank.v1beta1.MsgSend',
+                               '/cosmos.bank.v1beta1.MsgMultiSend'], SIGNER)
+    adapter.commit(SIGNER, ctx)
+    assert len(msgs) == 2
+    assert not chain.calls
+
+
+def test_delegate_queries_validators_only():
+    """MsgDelegate needs the validator set but not the signer's staking state."""
+    chain = FakeChain()
+    adapter = make_adapter(chain)
+    adapter.build(['/cosmos.staking.v1beta1.MsgDelegate'], SIGNER)
+    assert chain.calls == ['validators']
+
+
+def test_staking_lookups_cached_within_block():
+    """Staking state and validators are fetched once per block, then again next block."""
+    chain = FakeChain()
+    adapter = make_adapter(chain)
+    for _ in range(3):
+        adapter.build([REDELEGATE], SIGNER)
+    assert chain.calls == [('staking', SIGNER), 'validators']
+    adapter.begin_block()
+    adapter.build([REDELEGATE], SIGNER)
+    assert len(chain.calls) == 4

@@ -19,6 +19,34 @@ def get_current_height(url_rpc: str) -> int:
     return int(response.json()["result"]["sync_info"]["latest_block_height"])
 
 
+def parse_new_block_event(message: dict):
+    """
+    Extracts (height, txs, tx_results) from a NewBlock websocket event.
+    tx_results is None when the node doesn't include them (CometBFT < 0.38).
+    Returns None for other messages, such as the subscription acknowledgement.
+    """
+    data = message.get('result', {}).get('data', {})
+    if data.get('type') != 'tendermint/event/NewBlock':
+        return None
+    value = data['value']
+    block = value['block']
+    txs = block['data']['txs'] or []
+    finalize = value.get('result_finalize_block')
+    tx_results = (finalize.get('tx_results') or []
+                  ) if finalize is not None else None
+    return int(block['header']['height']), txs, tx_results
+
+
+def get_block_results(url_rpc: str, height: int) -> list:
+    """
+    Returns the execution results of the transactions in a block.
+    """
+    response = requests.get(
+        f"{url_rpc}/block_results", params={"height": height}, timeout=10)
+    response.raise_for_status()
+    return response.json()["result"].get("txs_results") or []
+
+
 def decode_message_types(tx_b64: str) -> list:
     """
     Returns the message type URLs contained in a base64-encoded transaction.

@@ -127,7 +127,7 @@ If a leader transaction contains no supported messages, it is skipped.
 ### Staking cap
 
 Each signer can have at most `max_entries` pending unbonding **plus** redelegation entries in
-total. `max_entries` is read from the follower chain's staking params (7 by default). Pending
+total. `max_entries` is read once at startup from the follower chain's staking params (7 by default). Pending
 entries are counted from the chain itself, so the cap survives restarts. When an entry
 reaches the end of the unbonding period, its slot becomes available again.
 
@@ -141,17 +141,34 @@ signers.
 
 ## Metrics and records
 
+A broadcast only means the transaction was accepted into the mempool. The mimicker then
+watches follower blocks (using the execution results carried by the NewBlock event) and
+records each transaction as one of:
+
+* **succeeded**: included and executed with code 0.
+* **failed** at stage `checktx` (rejected at broadcast), `deliver` (included but failed
+  execution, e.g. an expired IBC client) or `timeout` (not included within 20 blocks).
+
+Transactions that never reach the node (for example, HTTP errors after retries) are logged
+but not recorded.
+
 When `[prometheus]` is enabled, the following metrics are exposed:
 
 | Metric | Type | Description |
 |---|---|---|
-| `messages_total{msg_type}` | counter | Messages broadcast, by type URL |
-| `transactions_total` | counter | Transactions broadcast |
-| `gas_total` | counter | Gas used by broadcast transactions |
-| `signer_balances{address}` | gauge | Signer balances in `denom` |
+| `transactions_total` | counter | Successfully executed transactions |
+| `messages_total{msg_type}` | counter | Messages in successfully executed transactions |
+| `failed_transactions_total{stage}` | counter | Failed transactions by stage (`checktx`, `deliver`, `timeout`) |
+| `failed_messages_total{msg_type}` | counter | Messages in failed transactions |
+| `signer_balances{address}` | gauge | Signer balances in `denom`. Queried for all signers at startup, then for a signer when one of its transactions is included in a block |
 
-When `[records]` is enabled, the message and transaction totals are saved to the records
-file after every block.
+When `[records]` is enabled, the records file is saved after every block. It contains:
+
+| Key | Description |
+|---|---|
+| `total_transactions`, `total_messages`, `messages` | Successful transaction and message counts, messages by type |
+| `failed_transactions`, `failed_messages_total`, `failed_messages` | Failed transaction and message counts, messages by type |
+| `recent_failures` | The last 100 failed transactions: hash, signer, stage, height, message types and reason |
 
 ## Usage
 

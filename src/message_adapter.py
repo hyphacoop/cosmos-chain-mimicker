@@ -10,14 +10,44 @@ from src import utils_tx
 from src.chain_client import StakingState
 
 
+class TxContext:
+    """
+    Working state for one candidate transaction. The signer's staking state is
+    only fetched when a handler needs it, and is a copy until committed.
+    """
+
+    def __init__(self, adapter: 'MessageAdapter', signer: str):
+        self._adapter = adapter
+        self.signer = signer
+        self._staking = None
+
+    @property
+    def staking(self) -> StakingState:
+        """
+        The signer's staking state, fetched on first access.
+        """
+        if self._staking is None:
+            self._staking = copy.deepcopy(
+                self._adapter.staking_state(self.signer))
+        return self._staking
+
+    @property
+    def staking_loaded(self):
+        """
+        The staking state if a handler already fetched it, else None.
+        """
+        return self._staking
+
+
 class MessageAdapter():
     """
     Assembles messages based on their type.
 
-    Chain lookups are cached per block; call begin_block() before processing a new block.
+    Chain lookups happen only when a handler needs them and are cached for the
+    current block; call begin_block() before processing a new block.
     """
 
-    def __init__(self, config: dict, chain, signer_addresses: list):
+    def __init__(self, config: dict, chain, signer_addresses: list, max_entries: int):
         self.dispatch_table = {
             '/cosmos.bank.v1beta1.MsgSend': self.handle_send,
             '/cosmos.bank.v1beta1.MsgMultiSend': self.handle_multisend,
@@ -35,6 +65,7 @@ class MessageAdapter():
         self.denom = config['follower']['denom']
         self.chain = chain
         self.signer_addresses = list(signer_addresses)
+        self.max_entries = max_entries  # per-account staking entry cap, read at startup
         self._cache = {}
         self._staking = {}
 
@@ -54,25 +85,19 @@ class MessageAdapter():
 
     def bonded_validators(self) -> list:
         """
-        Bonded validator operator addresses (cached per block).
+        Bonded validator operator addresses (fetched on demand, cached per block).
         """
         return self._cached('validators', self.chain.bonded_validators)
 
-    def max_entries(self) -> int:
-        """
-        Staking max_entries param, used as the per-account cap (cached per block).
-        """
-        return self._cached('max_entries', self.chain.max_entries)
-
     def voting_proposals(self) -> list:
         """
-        Proposal ids in voting period (cached per block).
+        Proposal ids in voting period (fetched on demand, cached per block).
         """
         return self._cached('proposals', self.chain.voting_proposals)
 
     def staking_state(self, address: str) -> StakingState:
         """
-        Staking state of an address (cached per block, updated on commit).
+        Staking state of an address (fetched on demand, cached per block, updated on commit).
         """
         if address not in self._staking:
             self._staking[address] = self.chain.staking_state(address)
@@ -89,27 +114,27 @@ class MessageAdapter():
     def build(self, type_urls: list, signer: str):
         """
         Builds the messages for a transaction signed by signer.
-        Returns (messages, staking_state). The staking state is a working copy
-        reflecting the built messages; pass it to commit() if the tx is used.
+        Returns (messages, context); pass the context to commit() if the tx is used.
         """
-        state = copy.deepcopy(self.staking_state(signer))
+        ctx = TxContext(self, signer)
         msgs = []
         for url in self.supported(type_urls):
-            msg = self.dispatch_table[url](signer, state)
+            msg = self.dispatch_table[url](signer, ctx)
             if msg is not None:
                 msgs.append(msg)
-        return msgs, state
+        return msgs, ctx
 
-    def commit(self, signer: str, state: StakingState):
+    def commit(self, signer: str, ctx: TxContext):
         """
-        Records the staking state produced by a broadcast transaction.
+        Records the staking changes made by a broadcast transaction.
         """
-        self._staking[signer] = state
+        if ctx.staking_loaded is not None:
+            self._staking[signer] = ctx.staking_loaded
 
-    # Handlers: each takes the signer address and its working staking state,
-    # and returns a message or None when it cannot be built for this signer.
+    # Handlers: each takes the signer address and the tx context, and returns
+    # a message or None when it cannot be built for this signer.
 
-    def handle_send(self, signer: str, _state: StakingState):
+    def handle_send(self, signer: str, _ctx: TxContext):
         """
         bank send to another configured signer
         """
@@ -117,13 +142,13 @@ class MessageAdapter():
             addr for addr in self.signer_addresses if addr != signer] or [signer]
         return utils_tx.send_msg(signer, random.choice(recipients), 1, self.denom)
 
-    def handle_multisend(self, signer: str, _state: StakingState):
+    def handle_multisend(self, signer: str, _ctx: TxContext):
         """
         bank multi-send to all configured signers
         """
         return utils_tx.multisend_msg(signer, self.signer_addresses, 1, self.denom)
 
-    def handle_delegate(self, signer: str, state: StakingState):
+    def handle_delegate(self, signer: str, ctx: TxContext):
         """
         staking delegate to a random bonded validator
         """
@@ -131,15 +156,18 @@ class MessageAdapter():
         if not validators:
             return None
         val = random.choice(validators)
-        if val not in state.delegations:
+        # Only track the new delegation if the state was already fetched; no query needed.
+        state = ctx.staking_loaded
+        if state is not None and val not in state.delegations:
             state.delegations.append(val)
         return utils_tx.delegate_msg(signer, val, 5, self.denom)
 
-    def handle_redelegate(self, signer: str, state: StakingState):
+    def handle_redelegate(self, signer: str, ctx: TxContext):
         """
         staking redelegate from an existing delegation, subject to the max_entries cap
         """
-        if state.pending_entries >= self.max_entries():
+        state = ctx.staking
+        if state.pending_entries >= self.max_entries:
             return None
         # A validator that received a redelegation can't be redelegated from until it matures.
         sources = [
@@ -157,25 +185,27 @@ class MessageAdapter():
             state.delegations.append(dst)
         return utils_tx.redelegate_msg(signer, src, dst, 1, self.denom)
 
-    def handle_undelegate(self, signer: str, state: StakingState):
+    def handle_undelegate(self, signer: str, ctx: TxContext):
         """
         staking unbond from an existing delegation, subject to the max_entries cap
         """
-        if state.pending_entries >= self.max_entries() or not state.delegations:
+        state = ctx.staking
+        if state.pending_entries >= self.max_entries or not state.delegations:
             return None
         val = random.choice(state.delegations)
         state.pending_entries += 1
         return utils_tx.undelegate_msg(signer, val, 1, self.denom)
 
-    def handle_withdraw_reward(self, signer: str, state: StakingState):
+    def handle_withdraw_reward(self, signer: str, ctx: TxContext):
         """
         distribution withdraw-rewards from an existing delegation
         """
-        if not state.delegations:
+        delegations = ctx.staking.delegations
+        if not delegations:
             return None
-        return utils_tx.withdraw_reward_msg(signer, random.choice(state.delegations))
+        return utils_tx.withdraw_reward_msg(signer, random.choice(delegations))
 
-    def handle_vote(self, signer: str, _state: StakingState):
+    def handle_vote(self, signer: str, _ctx: TxContext):
         """
         gov vote yes on a proposal in voting period
         """
@@ -185,7 +215,7 @@ class MessageAdapter():
             return None
         return utils_tx.vote_msg(signer, random.choice(proposals))
 
-    def handle_wasm_execute(self, signer: str, _state: StakingState):
+    def handle_wasm_execute(self, signer: str, _ctx: TxContext):
         """
         wasm execute of the configured contract command
         """
@@ -194,7 +224,7 @@ class MessageAdapter():
             return None
         return utils_tx.wasm_execute_msg(signer, wasm['contract'], wasm['command'])
 
-    def handle_authz_exec(self, signer: str, _state: StakingState):
+    def handle_authz_exec(self, signer: str, _ctx: TxContext):
         """
         authz exec of withdraw-rewards on behalf of the signer's configured granter
         """
@@ -209,7 +239,7 @@ class MessageAdapter():
         return utils_tx.authz_exec_msg(
             signer, [utils_tx.withdraw_reward_msg(granter, val) for val in vals])
 
-    def handle_ibc_transfer(self, signer: str, _state: StakingState):
+    def handle_ibc_transfer(self, signer: str, _ctx: TxContext):
         """
         ibc-transfer transfer to the configured recipient
         """

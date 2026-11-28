@@ -8,13 +8,52 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from cosmpy.aerial.client import LedgerClient, NetworkConfig
-from cosmpy.aerial.exceptions import BroadcastError, NotFoundError
+from cosmpy.aerial.exceptions import BroadcastError
 from cosmpy.aerial.tx import SigningCfg, Transaction, TxFee
 from cosmpy.protos.cosmos.base.query.v1beta1.pagination_pb2 import PageRequest
 from cosmpy.protos.cosmos.staking.v1beta1 import query_pb2 as staking_query
 
 SEQUENCE_ERRORS = ('account sequence mismatch', 'incorrect account sequence')
+
+
+class RateLimitRetry(Retry):
+    """
+    Retries rate limits (429) on any request, honoring Retry-After.
+    Gateway errors (5xx) are only retried for GETs: a broadcast that hit a 5xx
+    may already have reached the node, and resending it would be a duplicate.
+    """
+
+    def is_retry(self, method: str, status_code: int, has_retry_after: bool = False) -> bool:
+        if method.upper() == 'POST' and status_code != 429:
+            return False
+        return super().is_retry(method, status_code, has_retry_after)
+
+
+def retrying_adapter() -> HTTPAdapter:
+    """
+    HTTP adapter with exponential backoff (1s, 2s, 4s, ... capped at 30s).
+    After the last attempt the error response is returned to the caller.
+    """
+    return HTTPAdapter(max_retries=RateLimitRetry(
+        total=5,
+        backoff_factor=1,
+        backoff_max=30,
+        status_forcelist=(429, 502, 503, 504),
+        allowed_methods=frozenset({'GET', 'POST'}),
+        raise_on_status=False,
+    ))
+
+
+def mount_retries(session: requests.Session):
+    """
+    Applies the retrying adapter to all http(s) requests made by a session.
+    """
+    adapter = retrying_adapter()
+    session.mount('https://', adapter)
+    session.mount('http://', adapter)
 
 
 @dataclass
@@ -69,6 +108,11 @@ class ChainClient:
             fee_denomination=self.denom,
             staking_denomination=self.denom,
         ))
+        # All of LedgerClient's REST module clients share this RestClient session.
+        mount_retries(
+            self.client.txs.rest_client._session)  # pylint: disable=protected-access
+        self.session = requests.Session()
+        mount_retries(self.session)
         self._accounts = {}  # address -> [account_number, sequence]
 
     # Queries
@@ -135,21 +179,12 @@ class ChainClient:
         """
         Returns the ids of gov proposals currently in their voting period.
         """
-        response = requests.get(
+        response = self.session.get(
             f'{self.rest_url}/cosmos/gov/v1/proposals',
             params={'proposal_status': 'PROPOSAL_STATUS_VOTING_PERIOD'},
             timeout=10)
         response.raise_for_status()
         return [int(prop['id']) for prop in response.json().get('proposals', [])]
-
-    def tx_gas_used(self, tx_hash: str):
-        """
-        Returns the gas used by a transaction, or None if it is not indexed.
-        """
-        try:
-            return self.client.query_tx(tx_hash).gas_used
-        except NotFoundError:
-            return None
 
     # Transactions
 
