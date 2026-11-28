@@ -1,229 +1,131 @@
 """
-Helper functions for tx JSON file generation
+Helper functions that assemble protobuf transaction messages.
 """
 
+import json
 import time
 
+from google.protobuf.any_pb2 import Any as ProtoAny
+from cosmpy.protos.cosmos.authz.v1beta1.tx_pb2 import MsgExec
+from cosmpy.protos.cosmos.bank.v1beta1.bank_pb2 import Input, Output
+from cosmpy.protos.cosmos.bank.v1beta1.tx_pb2 import MsgMultiSend, MsgSend
+from cosmpy.protos.cosmos.base.v1beta1.coin_pb2 import Coin
+from cosmpy.protos.cosmos.distribution.v1beta1.tx_pb2 import MsgWithdrawDelegatorReward
+from cosmpy.protos.cosmos.gov.v1 import gov_pb2
+from cosmpy.protos.cosmos.gov.v1.tx_pb2 import MsgVote
+from cosmpy.protos.cosmos.staking.v1beta1.tx_pb2 import (
+    MsgBeginRedelegate, MsgDelegate, MsgUndelegate)
+from cosmpy.protos.cosmwasm.wasm.v1.tx_pb2 import MsgExecuteContract
+from cosmpy.protos.ibc.applications.transfer.v1.tx_pb2 import MsgTransfer
+from cosmpy.protos.ibc.core.client.v1.client_pb2 import Height
 
-def send_message_json(sender, recipient, amount, denom: str = "uatom"):
+
+def type_url(msg) -> str:
+    """
+    Returns the type URL of a protobuf message.
+    """
+    return f'/{msg.DESCRIPTOR.full_name}'
+
+
+def coin(amount: int, denom: str) -> Coin:
+    """
+    Assemble a coin
+    """
+    return Coin(denom=denom, amount=str(amount))
+
+
+def send_msg(sender: str, recipient: str, amount: int, denom: str) -> MsgSend:
     """
     Assemble bank send message
     """
-    return {
-        "@type": "/cosmos.bank.v1beta1.MsgSend",
-        "to_address": recipient,
-        "from_address": sender,
-        "amount": [{"denom": str(denom), "amount": str(amount)}],
-    }
+    return MsgSend(from_address=sender, to_address=recipient, amount=[coin(amount, denom)])
 
 
-def multisend_message_json(sender, recipients, amount, denom: str = "uatom"):
+def multisend_msg(sender: str, recipients: list, amount: int, denom: str) -> MsgMultiSend:
     """
     Assemble bank multi-send message
     """
-    outputs = []
-    for recipient in recipients:
-        outputs.append(
-            {
-                "address": recipient,
-                "coins": [{"denom": str(denom), "amount": str(amount)}],
-            }
-        )
-    return {
-        "@type": "/cosmos.bank.v1beta1.MsgMultiSend",
-        "inputs": [
-            {
-                "address": sender,
-                "coins": [
-                    {"denom": str(denom), "amount": str(
-                        amount * len(recipients))}
-                ],
-            }
-        ],
-        "outputs": outputs
-    }
+    return MsgMultiSend(
+        inputs=[Input(address=sender, coins=[
+                      coin(amount * len(recipients), denom)])],
+        outputs=[Output(address=recipient, coins=[coin(amount, denom)])
+                 for recipient in recipients])
 
 
-def delegate_message_json(del_addr, val_addr, amount, denom: str = "uatom"):
+def delegate_msg(del_addr: str, val_addr: str, amount: int, denom: str) -> MsgDelegate:
     """
     Assemble staking delegate message
     """
-    return {
-        "@type": "/cosmos.staking.v1beta1.MsgDelegate",
-        "delegator_address": del_addr,
-        "validator_address": val_addr,
-        "amount": {"denom": str(denom), "amount": str(amount)},
-    }
+    return MsgDelegate(
+        delegator_address=del_addr, validator_address=val_addr, amount=coin(amount, denom))
 
 
-def redelegate_message_json(
-    del_addr, src_addr, dst_addr, amount, denom: str = "uatom"
-):
+def redelegate_msg(del_addr: str, src_addr: str, dst_addr: str,
+                   amount: int, denom: str) -> MsgBeginRedelegate:
     """
     Assemble staking redelegate message
     """
-    return {
-        "@type": "/cosmos.staking.v1beta1.MsgBeginRedelegate",
-        "delegator_address": del_addr,
-        "validator_src_address": src_addr,
-        "validator_dst_address": dst_addr,
-        "amount": {"denom": str(denom), "amount": str(amount)},
-    }
+    return MsgBeginRedelegate(
+        delegator_address=del_addr,
+        validator_src_address=src_addr,
+        validator_dst_address=dst_addr,
+        amount=coin(amount, denom))
 
 
-def undelegate_message_json(del_addr, val_addr, amount, denom: str = "uatom"):
+def undelegate_msg(del_addr: str, val_addr: str, amount: int, denom: str) -> MsgUndelegate:
     """
     Assemble staking unbond message
     """
-    return {
-        "@type": "/cosmos.staking.v1beta1.MsgUndelegate",
-        "delegator_address": del_addr,
-        "validator_address": val_addr,
-        "amount": {"denom": str(denom), "amount": str(amount)},
-    }
+    return MsgUndelegate(
+        delegator_address=del_addr, validator_address=val_addr, amount=coin(amount, denom))
 
 
-def withdraw_reward_message_json(del_addr, val_addr):
+def withdraw_reward_msg(del_addr: str, val_addr: str) -> MsgWithdrawDelegatorReward:
     """
     Assemble distribution withdraw-reward message
     """
-    return {
-        "@type": "/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward",
-        "delegator_address": del_addr,
-        "validator_address": val_addr,
-    }
+    return MsgWithdrawDelegatorReward(delegator_address=del_addr, validator_address=val_addr)
 
 
-def vote_message_json(voter: str, proposal: str, option: str = "VOTE_OPTION_YES"):
+def vote_msg(voter: str, proposal_id: int, option: int = gov_pb2.VOTE_OPTION_YES) -> MsgVote:
     """
-    Assemble gov vote message
+    Assemble gov v1 vote message
     """
-    return {
-        "@type": "/cosmos.gov.v1.MsgVote",
-        "proposal_id": proposal,
-        "voter": voter,
-        "option": option,
-        "metadata": ""
-    }
+    return MsgVote(proposal_id=proposal_id, voter=voter, option=option)
 
 
-def authz_exec_message_json(grantee: str, msgs: list):
+def authz_exec_msg(grantee: str, msgs: list) -> MsgExec:
     """
-    Assemble authz exec message
+    Assemble authz exec message wrapping the provided messages
     """
-    return {
-        "@type": "/cosmos.authz.v1beta1.MsgExec",
-        "grantee": grantee,
-        "msgs": msgs
-    }
+    packed = []
+    for msg in msgs:
+        proto_any = ProtoAny()
+        proto_any.Pack(msg, type_url_prefix='/')
+        packed.append(proto_any)
+    return MsgExec(grantee=grantee, msgs=packed)
 
 
-def liquid_tokenize_message_json(
-        delegator: str,
-        validator: str,
-        owner: str,
-        amount: int,
-        denom: str = "uatom"):
+def ibc_transfer_msg(sender: str, receiver: str, channel: str, amount: int, denom: str,
+                     timeout_offset_ns: int = 3600 * 10**9) -> MsgTransfer:
     """
-    Assemble liquid tokenize-share message
+    Assemble ibc-transfer transfer message with a timestamp timeout
     """
-    return {
-        "@type": '/gaia.liquid.v1beta1.MsgTokenizeShares',
-        "delegator_address": delegator,
-        "validator_address": validator,
-        "amount": {
-            "denom": denom,
-            "amount": str(amount)
-        },
-        "tokenized_share_owner": owner
-    }
+    return MsgTransfer(
+        source_port='transfer',
+        source_channel=channel,
+        token=coin(amount, denom),
+        sender=sender,
+        receiver=receiver,
+        timeout_height=Height(revision_number=0, revision_height=0),
+        timeout_timestamp=time.time_ns() + timeout_offset_ns)
 
 
-def liquid_redeem_message_json(
-        delegator: str,
-        amount: str,
-        denom: str):
+def wasm_execute_msg(sender: str, contract: str, msg: str, funds: list = None) \
+        -> MsgExecuteContract:
     """
-    Assemble liquid redeem-tokens message
+    Assemble wasm execute message from a JSON string
     """
-    return {
-        "@type": '/gaia.liquid.v1beta1.MsgRedeemTokensForShares',
-        "delegator_address": delegator,
-        "amount": {
-            "denom": denom,
-            "amount": amount
-        }
-    }
-
-
-def ibc_transfer_message_json(sender: str, recipient: dict,
-                              amount: int, denom: str = "uatom",
-                              timeout_offset: int = 3600000000000):
-    """
-    Assemble ibc-transfer transfer message
-    """
-    receiver = recipient['receiver']
-    channel = recipient['channel']
-    return {
-        "@type": "/ibc.applications.transfer.v1.MsgTransfer",
-        "source_port": "transfer",
-        "source_channel": channel,
-        "token": {
-            "denom": denom,
-            "amount": f'{amount}'
-        },
-        "sender": sender,
-        "receiver": receiver,
-        "timeout_height": {
-            "revision_number": "0",
-            "revision_height": "0"
-        },
-        "timeout_timestamp": f'{time.time() * 1000000000 + timeout_offset:.0f}',
-        "memo": "",
-        "encoding": ""
-
-    }
-
-
-def wasm_execute_message_json(sender: str, contract: str, msg: dict, funds: list):
-    """
-    Assemble wasm execute message
-    """
-    return {
-        "@type": "/cosmwasm.wasm.v1.MsgExecuteContract",
-        "sender": sender,
-        "contract": contract,
-        "msg": msg,
-        "funds": funds
-    }
-
-
-def transaction_json(
-    messages: list,
-    gas_prices: float = 0.005,
-    fee_denom: str = "uatom",
-    gas_limit: int = 1000000,
-    memo: str = "",
-):
-    """
-    Compile transaction JSON from message array
-    """
-    fee_amount = int(gas_limit * gas_prices)
-    return {
-        "body": {
-            "messages": messages,
-            "memo": memo,
-            "timeout_height": "0",
-            "extension_options": [],
-            "non_critical_extension_options": [],
-        },
-        "auth_info": {
-            "signer_infos": [],
-            "fee": {
-                "amount": [{"denom": str(fee_denom), "amount": str(fee_amount)}],
-                "gas_limit": str(gas_limit),
-                "payer": "",
-                "granter": "",
-            },
-        },
-    }
+    json.loads(msg)  # fail early on invalid JSON
+    return MsgExecuteContract(
+        sender=sender, contract=contract, msg=msg.encode('utf-8'), funds=funds or [])

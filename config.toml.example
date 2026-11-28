@@ -1,0 +1,44 @@
+[leader]
+# CometBFT RPC of the chain whose transactions are mimicked
+rpc = "https://<leader-rpc>"
+
+[follower]
+# CometBFT RPC of the target chain (used for the NewBlock websocket)
+rpc = "https://<follower-rpc>"
+# REST (LCD) API of the target chain (used for queries and broadcasting)
+api = "https://<follower-rest-api>"
+chain_id = "<follower-chain-id>"
+prefix = "cosmos"
+denom = "uatom"
+gas_price = 0.005
+gas_limit = 1000000
+# One file per signer, each containing a BIP39 mnemonic
+signers = [
+  "keys/signer1.mnemonic",
+  "keys/signer2.mnemonic",
+  "keys/signer3.mnemonic"
+]
+
+# Optional: required to mimic MsgTransfer
+[ibc]
+recipient = "cosmos*"
+channel = "channel-*"
+
+# Optional: required to mimic MsgExecuteContract
+[wasm]
+contract = "cosmos*"
+command = '{"<method>": {}}'
+
+# Optional: required to mimic MsgExec
+[authz]
+# "<grantee address>" = "<granter address>"
+# Grantees must be configured signers.
+# "cosmos1grantee..." = "cosmos1granter..."
+
+[records]
+enable = true
+filename = "records.json"
+
+[prometheus]
+enable = true
+port = 8000

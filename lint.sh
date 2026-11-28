@@ -1,28 +1,14 @@
 #!/bin/bash
-pylint=0
-yamllint=0
-
-if [ ! $CI ]
+# Lint the Python sources. Outside CI, auto-format first.
+if [ ! "$CI" ]
 then
-	echo "Auto-formatting python"
-	python -m autopep8 --in-place --recursive .
-
-    echo "Linting python"
-    python -m pylint src/*.py
+    echo "Auto-formatting python"
+    python -m autopep8 --in-place --recursive src tests
 fi
 
-if [ $CI ]
+echo "Linting python"
+if ! python -m pylint src tests
 then
-    echo "Linting python"
-    find . -type f -name "*.py" | xargs pylint
-    if [ $? -ne 0 ]
-    then
-    	pylint=1
-    	echo "Linting python failed"
-    fi
-fi
-
-if [ $pylint -ne 0 ]
-then
-	exit 1
+    echo "Linting python failed"
+    exit 1
 fi

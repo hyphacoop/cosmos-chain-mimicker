@@ -1,0 +1,8 @@
+[MAIN]
+# Generated protobuf modules can't be introspected statically.
+ignored-modules=cosmpy.protos.*,google.protobuf.*
+
+[DESIGN]
+max-args=6
+max-positional-arguments=6
+max-attributes=16
