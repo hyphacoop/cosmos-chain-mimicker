@@ -172,14 +172,21 @@ repo. This repo only provides the image. The manifests live in the GitOps repo.
 
 ### Image
 
-CI builds the image on every push and publishes it to
-`ghcr.io/hyphacoop/cosmos-chain-mimicker` from `main` and from `v*` tags:
+The *Build and push Docker image* workflow publishes the image to
+`ghcr.io/hyphacoop/cosmos-chain-mimicker` when a `v*` tag is pushed, or when it is run
+manually from the Actions tab (on any branch):
 
 | Tag | Published on |
 |---|---|
-| `sha-<short sha>` | every push to `main` and every `v*` tag |
-| `main` | every push to `main` |
-| `<major>.<minor>.<patch>`, `<major>.<minor>` | `v*` tags |
+| `<major>.<minor>.<patch>`, `<major>.<minor>` | `v*` tags in semver form, e.g. `v1.2.3` |
+| `sha-<short sha>` | every run |
+| `main` | manual runs on `main` |
+
+To release, tag and push:
+```
+git tag v1.2.3
+git push origin v1.2.3
+```
 
 Pin a `sha-` or version tag in the GitOps repo. If the GHCR package is private, the
 cluster needs an image pull secret.
