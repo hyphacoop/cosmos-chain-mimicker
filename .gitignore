@@ -213,8 +213,7 @@ marimo/_static/
 marimo/_lsp/
 __marimo__/
 
-# Signer mnemonics and runtime records
+# Signer mnemonics and local config
 keys/
-records.json
 !tests/fixtures/*.json
 config.toml

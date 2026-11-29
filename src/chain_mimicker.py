@@ -5,7 +5,6 @@ See config.toml for required settings.
 import asyncio
 import json
 import logging
-import os
 import threading
 from collections import deque
 
@@ -23,32 +22,7 @@ from src.tx_tracker import PendingTx, TxOutcome, TxTracker
 
 REQUIRED_FOLLOWER_KEYS = ('rpc', 'api', 'chain_id',
                           'prefix', 'denom', 'signers')
-RECENT_FAILURES = 100  # failed txs kept in the records file
 WS_MAX_MESSAGE_BYTES = 64 * 1024 * 1024  # NewBlock events carry whole blocks
-
-
-def new_records() -> dict:
-    """
-    Empty records. Successful counts only include transactions that executed
-    successfully on the follower chain.
-    """
-    return {
-        'total_messages': 0,
-        'total_transactions': 0,
-        'messages': {},
-        'failed_messages_total': 0,
-        'failed_transactions': 0,
-        'failed_messages': {},
-        'recent_failures': [],
-    }
-
-
-def count_types(counts: dict, msg_types: list):
-    """
-    Increments per-type message counts.
-    """
-    for msg_type in msg_types:
-        counts[msg_type] = counts.get(msg_type, 0) + 1
 
 
 def select_signer(queue: deque, used: set, supported_count: int, build):
@@ -96,7 +70,9 @@ def load_config(filename: str) -> dict:
         raise ValueError('At least one signer must be configured')
     for section in ('ibc', 'wasm', 'authz'):
         config.setdefault(section, {})
-    config.setdefault('records', {'enable': False})
+    if 'records' in config:
+        logging.warning(
+            'The [records] config section is no longer supported and is ignored')
     config.setdefault('prometheus', {'enable': False})
     return config
 
@@ -160,10 +136,6 @@ class ChainMimicker():
         # Signers whose balance changed (a tx of theirs was included) since the last refresh.
         self.stale_balances = set()
 
-        self.records = new_records()
-        if self.config['records']['enable']:
-            self.load_records()
-
     def run(self):
         """
         Start the metrics server (if enabled) and follow new blocks.
@@ -179,26 +151,8 @@ class ChainMimicker():
         """
         Run prometheus metrics server
         """
-        start_http_server(self.config['prometheus']['port'], addr='127.0.0.1')
-
-    def load_records(self):
-        """
-        Populate records dictionary
-        """
-        if os.path.exists(self.config['records']['filename']):
-            with open(self.config['records']['filename'], 'r', encoding='utf-8') as infile:
-                loaded = json.load(infile)
-            loaded.pop('tx_hashes', None)  # written by older versions
-            self.records = {**new_records(), **loaded}
-        else:
-            self.save_records()
-
-    def save_records(self):
-        """
-        Save records dictionary
-        """
-        with open(self.config['records']['filename'], 'w', encoding='utf-8') as outfile:
-            json.dump(self.records, outfile, indent=4)
+        start_http_server(self.config['prometheus']['port'],
+                          addr=self.config['prometheus'].get('addr', '127.0.0.1'))
 
     def broadcast(self, signer: str, msgs: list, height: int):
         """
@@ -222,7 +176,7 @@ class ChainMimicker():
 
     def record_success(self, outcome: TxOutcome):
         """
-        Update metrics and records for a successfully executed transaction.
+        Log and update metrics for a successfully executed transaction.
         """
         msg_types = outcome.tx.msg_types
         logging.info('Tx %s from %s succeeded at height %s: %s', outcome.tx.tx_hash,
@@ -231,32 +185,21 @@ class ChainMimicker():
             self.counter_transactions.inc()
             for msg_type in msg_types:
                 self.counter_messages.labels(msg_type=msg_type).inc()
-        if self.config['records']['enable']:
-            self.records['total_transactions'] += 1
-            self.records['total_messages'] += len(msg_types)
-            count_types(self.records['messages'], msg_types)
 
     def record_failure(self, signer: str, msg_types: list, stage: str,
                        tx_hash: str = '', reason: str = '', height=None):
         """
-        Update metrics and records for a failed transaction.
+        Log and update metrics for a failed transaction.
         stage: 'checktx' (rejected at broadcast), 'deliver' (failed on execution)
         or 'timeout' (never included in a block).
         """
-        logging.warning('Tx %s from %s failed (%s): %s: %s', tx_hash or '-', signer, stage,
+        logging.warning('Tx %s from %s failed (%s) at height %s: %s: %s', tx_hash or '-',
+                        signer, stage, height if height is not None else '-',
                         ', '.join(msg_types), reason)
         if self.config['prometheus']['enable']:
             self.counter_failed_transactions.labels(stage=stage).inc()
             for msg_type in msg_types:
                 self.counter_failed_messages.labels(msg_type=msg_type).inc()
-        if self.config['records']['enable']:
-            self.records['failed_transactions'] += 1
-            self.records['failed_messages_total'] += len(msg_types)
-            count_types(self.records['failed_messages'], msg_types)
-            self.records['recent_failures'].append({
-                'tx_hash': tx_hash, 'signer': signer, 'stage': stage, 'height': height,
-                'msg_types': msg_types, 'reason': reason[:500]})
-            del self.records['recent_failures'][:-RECENT_FAILURES]
 
     def record_outcome(self, outcome: TxOutcome):
         """
@@ -341,24 +284,20 @@ class ChainMimicker():
 
     def handle_new_block(self, event: tuple):
         """
-        Handles a follower NewBlock event: records results of our transactions in
+        Handles a follower NewBlock event: resolves results of our transactions in
         it, refreshes balances of their signers, then mimics the latest leader block
         if it has not been mimicked yet.
         """
         height, txs, tx_results = event
         self.follower_height = height
-        try:
-            self.resolve_transactions(height, txs, tx_results)
-            if self.config['prometheus']['enable']:
-                self.update_balances()
-            leader_height = utils.get_current_height(
-                self.config['leader']['rpc'])
-            if leader_height > self.last_leader_height:
-                self.last_leader_height = leader_height
-                self.mimic_transactions(leader_height)
-        finally:
-            if self.config['records']['enable']:
-                self.save_records()
+        self.resolve_transactions(height, txs, tx_results)
+        if self.config['prometheus']['enable']:
+            self.update_balances()
+        leader_height = utils.get_current_height(
+            self.config['leader']['rpc'])
+        if leader_height > self.last_leader_height:
+            self.last_leader_height = leader_height
+            self.mimic_transactions(leader_height)
 
     async def monitor_block(self):
         """

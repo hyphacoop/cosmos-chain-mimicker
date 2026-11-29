@@ -35,10 +35,8 @@ command = '{"<method>": {}}'
 # Grantees must be configured signers.
 # "cosmos1grantee..." = "cosmos1granter..."
 
-[records]
-enable = true
-filename = "records.json"
-
 [prometheus]
 enable = true
 port = 8000
+# Address the metrics server binds to. Use "0.0.0.0" in a container.
+# addr = "127.0.0.1"
