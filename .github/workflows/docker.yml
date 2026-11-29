@@ -1,6 +1,6 @@
 ---
 
-name: Docker
+name: Build and push Docker image
 on:
   push:
     branches: ["**"]
