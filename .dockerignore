@@ -1,0 +1,11 @@
+# Never send secrets or local config to the build context
+keys/
+config*.toml
+*.json
+
+.git
+.github
+.venv
+.pytest_cache
+**/__pycache__
+tests/

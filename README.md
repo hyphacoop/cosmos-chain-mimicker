@@ -92,19 +92,13 @@ signers. The granter must have granted the grantee a
 `/cosmos.distribution.v1beta1.MsgWithdrawDelegatorReward` authorization and must have at least
 one delegation.
 
-### `[records]`
-
-| Key        | Description                                        |
-|------------|----------------------------------------------------|
-| `enable`   | Persist message and transaction totals to a file   |
-| `filename` | Records file path, e.g. `records.json`             |
-
 ### `[prometheus]`
 
-| Key      | Description                                     |
-|----------|-------------------------------------------------|
-| `enable` | Serve Prometheus metrics on `127.0.0.1:<port>`  |
-| `port`   | Metrics port                                    |
+| Key      | Description                                                     | Default     |
+|----------|-----------------------------------------------------------------|-------------|
+| `enable` | Serve Prometheus metrics on `<addr>:<port>`                     | `false`     |
+| `port`   | Metrics port                                                    | required if enabled |
+| `addr`   | Bind address. Use `0.0.0.0` in a container                      | `127.0.0.1` |
 
 ## Supported transactions
 
@@ -139,18 +133,19 @@ can't build a transaction (for example, it has no delegation or has hit the stak
 next signer is tried. Mimicked transactions per block are therefore capped at the number of
 signers.
 
-## Metrics and records
+## Metrics
 
 A broadcast only means the transaction was accepted into the mempool. The mimicker then
 watches follower blocks (using the execution results carried by the NewBlock event) and
-records each transaction as one of:
+counts each transaction as one of:
 
 * **succeeded**: included and executed with code 0.
 * **failed** at stage `checktx` (rejected at broadcast), `deliver` (included but failed
   execution, e.g. an expired IBC client) or `timeout` (not included within 20 blocks).
 
-Transactions that never reach the node (for example, HTTP errors after retries) are logged
-but not recorded.
+Every outcome is logged. Failure log lines include the tx hash, signer, stage, height,
+message types and reason. Transactions that never reach the node (for example, HTTP errors
+after retries) are logged but not counted.
 
 When `[prometheus]` is enabled, the following metrics are exposed:
 
@@ -162,18 +157,110 @@ When `[prometheus]` is enabled, the following metrics are exposed:
 | `failed_messages_total{msg_type}` | counter | Messages in failed transactions |
 | `signer_balances{address}` | gauge | Signer balances in `denom`. Queried for all signers at startup, then for a signer when one of its transactions is included in a block |
 
-When `[records]` is enabled, the records file is saved after every block. It contains:
-
-| Key | Description |
-|---|---|
-| `total_transactions`, `total_messages`, `messages` | Successful transaction and message counts, messages by type |
-| `failed_transactions`, `failed_messages_total`, `failed_messages` | Failed transaction and message counts, messages by type |
-| `recent_failures` | The last 100 failed transactions: hash, signer, stage, height, message types and reason |
-
 ## Usage
 
 1. Copy `config.toml.example` to `config.toml` and modify the settings
 2. Run the mimicker with `python -m src.main`
+
+The config file path can be overridden with the `MIMICKER_CONFIG` environment variable
+(default `config.toml`). To run in a container or on Kubernetes, see [Deployment](#deployment).
+
+## Deployment
+
+The mimicker is meant to run on Kubernetes, deployed by Argo CD from a separate GitOps
+repo. This repo only provides the image. The manifests live in the GitOps repo.
+
+### Image
+
+CI builds the image on every push and publishes it to
+`ghcr.io/hyphacoop/cosmos-chain-mimicker` from `main` and from `v*` tags:
+
+| Tag | Published on |
+|---|---|
+| `sha-<short sha>` | every push to `main` and every `v*` tag |
+| `main` | every push to `main` |
+| `<major>.<minor>.<patch>`, `<major>.<minor>` | `v*` tags |
+
+Pin a `sha-` or version tag in the GitOps repo. If the GHCR package is private, the
+cluster needs an image pull secret.
+
+### Signer mnemonics
+
+Mnemonics are provided as a Kubernetes Secret with one key per signer.
+
+1. Create the mnemonic files locally as described in [Signer setup](#signer-setup).
+2. Create the Secret **before the first Argo CD sync**. Until it exists, the pod stays in
+   `ContainerCreating`:
+   ```
+   kubectl create namespace mimicker
+   kubectl -n mimicker create secret generic mimicker-signers \
+     --from-file=signer1=keys/signer1.mnemonic \
+     --from-file=signer2=keys/signer2.mnemonic \
+     --from-file=signer3=keys/signer3.mnemonic
+   ```
+   The key names (`signer1`, …) become filenames when the Secret is mounted.
+3. Mount the Secret read-only at `/etc/mimicker/keys`, and list one path per key in
+   `follower.signers`:
+   ```toml
+   signers = [
+     "/etc/mimicker/keys/signer1",
+     "/etc/mimicker/keys/signer2",
+     "/etc/mimicker/keys/signer3",
+   ]
+   ```
+   The Secret's key names and the paths in the config must match.
+4. The derived signer addresses are printed in the pod logs at startup (`kubectl logs`).
+   Fund them as described in [Signer setup](#signer-setup).
+
+To add, remove or rotate a signer, re-apply the Secret and restart the pod. Signers are
+loaded only at startup, so a Secret change alone does not take effect:
+```
+kubectl -n mimicker create secret generic mimicker-signers \
+  --from-file=signer1=keys/signer1.mnemonic ... \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n mimicker rollout restart deployment/<name>
+```
+If keys were added or removed, update `follower.signers` in the config as well.
+
+Argo CD doesn't track this Secret, so it won't prune or overwrite it. Later, the same
+Secret can be produced by External Secrets Operator, Sealed Secrets or SOPS without
+changing the Deployment.
+
+### Container contract
+
+What the manifests in the GitOps repo need to provide:
+
+* **Config:** the app reads `config.toml` from `MIMICKER_CONFIG`, which defaults to
+  `/etc/mimicker/config.toml` in the image. Mount a ConfigMap with a `config.toml` key at
+  `/etc/mimicker`. In a container, set `[prometheus] addr = "0.0.0.0"` and signer paths
+  under `/etc/mimicker/keys/`.
+* **Mnemonics:** mount the Secret read-only at `/etc/mimicker/keys` (see above).
+* **Restarts:** config and signers are read once at startup, so changes need a pod
+  restart. A Kustomize `configMapGenerator` can do this automatically for config changes.
+* **One replica, `Recreate` strategy:** two pods signing with the same accounts would
+  collide on account sequence numbers.
+* **Security:** the process runs as UID/GID 1000 and writes nothing to disk, so
+  `runAsNonRoot` and `readOnlyRootFilesystem` work. Set `fsGroup: 1000` so the mounted
+  mnemonics are readable.
+* **Metrics:** served on port 8000 (or the configured `port`) when `[prometheus]` is
+  enabled. There is no health endpoint.
+
+### Local container run
+
+To run the container without Kubernetes, build the image from this repo:
+```
+cosmos-chain-mimicker$ docker build -t cosmos-chain-mimicker .
+```
+Set the signer paths in `config.toml` to `/etc/mimicker/keys/signerN.mnemonic`. The
+mnemonic files must be readable by UID 1000. Then run:
+```
+cosmos-chain-mimicker$ docker run --rm --read-only -p 127.0.0.1:8000:8000 \
+  -v ./config.toml:/etc/mimicker/config.toml:ro \
+  -v ./keys:/etc/mimicker/keys:ro \
+  cosmos-chain-mimicker
+```
+To run a published image instead, replace `cosmos-chain-mimicker` with
+`ghcr.io/hyphacoop/cosmos-chain-mimicker:<tag>`.
 
 ## Development
 
