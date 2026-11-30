@@ -38,5 +38,11 @@ command = '{"<method>": {}}'
 [prometheus]
 enable = true
 port = 8000
-# Address the metrics server binds to. Use "0.0.0.0" in a container.
+# Address the metrics and health server binds to. Use "0.0.0.0" in a container.
 # addr = "127.0.0.1"
+
+[health]
+# GET /health on the [prometheus] addr/port: 200 while a follower block was handled
+# within max_block_age seconds, 503 otherwise. Served even if metrics are disabled.
+enable = true
+max_block_age = 120

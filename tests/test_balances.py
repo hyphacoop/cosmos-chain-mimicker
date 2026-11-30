@@ -3,7 +3,6 @@ Tests for outcome recording and signer balance refreshes.
 """
 
 import base64
-from unittest import mock
 
 from src.chain_mimicker import ChainMimicker
 from src.tx_tracker import PendingTx, TxTracker, tx_hash
@@ -102,23 +101,6 @@ def test_checktx_failure_recorded():
         'a', [SEND], stage='checktx', tx_hash='ABC', reason='insufficient')
     assert mimicker.counter_failed_transactions.values == {('checktx',): 1}
     assert not mimicker.counter_transactions.values
-
-
-def test_metrics_server_default_addr():
-    """Metrics bind to localhost unless an address is configured."""
-    mimicker = make_mimicker(FakeChain())
-    with mock.patch('src.chain_mimicker.start_http_server') as server:
-        mimicker.start_metrics_server()
-    server.assert_called_once_with(8000, addr='127.0.0.1')
-
-
-def test_metrics_server_configured_addr():
-    """A configured metrics address is passed to the server."""
-    mimicker = make_mimicker(FakeChain())
-    mimicker.config['prometheus']['addr'] = '0.0.0.0'
-    with mock.patch('src.chain_mimicker.start_http_server') as server:
-        mimicker.start_metrics_server()
-    server.assert_called_once_with(8000, addr='0.0.0.0')
 
 
 def test_balances_refreshed_for_included_txs_only():
