@@ -97,8 +97,15 @@ one delegation.
 | Key      | Description                                                     | Default     |
 |----------|-----------------------------------------------------------------|-------------|
 | `enable` | Serve Prometheus metrics on `<addr>:<port>`                     | `false`     |
-| `port`   | Metrics port                                                    | required if enabled |
-| `addr`   | Bind address. Use `0.0.0.0` in a container                      | `127.0.0.1` |
+| `port`   | Port for metrics and `/health`                                  | `8000`      |
+| `addr`   | Bind address for metrics and `/health`. Use `0.0.0.0` in a container | `127.0.0.1` |
+
+### `[health]`
+
+| Key             | Description                                                                 | Default |
+|-----------------|-----------------------------------------------------------------------------|---------|
+| `enable`        | Serve `GET /health` on the `[prometheus]` `addr`/`port`, even if metrics are disabled | `true`  |
+| `max_block_age` | Seconds since the last follower block before `/health` returns 503          | `120`   |
 
 ## Supported transactions
 
@@ -250,7 +257,20 @@ What the manifests in the GitOps repo need to provide:
   `runAsNonRoot` and `readOnlyRootFilesystem` work. Set `fsGroup: 1000` so the mounted
   mnemonics are readable.
 * **Metrics:** served on port 8000 (or the configured `port`) when `[prometheus]` is
-  enabled. There is no health endpoint.
+  enabled.
+* **Health:** `GET /health` on the same port returns 200 while a follower block was
+  handled within `[health] max_block_age` seconds (default 120), and 503 otherwise,
+  including when no block has arrived that long after startup. It is served even when
+  metrics are disabled. Use it as a liveness probe so a stalled websocket restarts the
+  pod. It is not meant as a readiness probe, since the pod serves no traffic:
+  ```yaml
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: 8000
+    initialDelaySeconds: 60
+    periodSeconds: 30
+  ```
 
 ### Local container run
 

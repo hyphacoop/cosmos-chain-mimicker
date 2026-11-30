@@ -6,15 +6,16 @@ import asyncio
 import json
 import logging
 import threading
+import time
 from collections import deque
 
 import requests
 import toml
 import websockets
 from cosmpy.aerial.exceptions import BroadcastError
-from prometheus_client import start_http_server, Counter, Gauge
+from prometheus_client import Counter, Gauge
 
-from src import utils, utils_tx
+from src import http_server, utils, utils_tx
 from src.chain_client import ChainClient
 from src.message_adapter import MessageAdapter
 from src.signers import load_signers
@@ -74,6 +75,11 @@ def load_config(filename: str) -> dict:
         logging.warning(
             'The [records] config section is no longer supported and is ignored')
     config.setdefault('prometheus', {'enable': False})
+    config['prometheus'].setdefault('port', 8000)
+    config['prometheus'].setdefault('addr', '127.0.0.1')
+    config.setdefault('health', {})
+    config['health'].setdefault('enable', True)
+    config['health'].setdefault('max_block_age', 120)
     return config
 
 
@@ -120,6 +126,8 @@ class ChainMimicker():
         self.tracker = TxTracker()
         self.last_leader_height = 0
         self.follower_height = 0
+        # Startup is the baseline, so /health fails if no block ever arrives.
+        self.last_block_time = time.monotonic()
 
         self.counter_messages = Counter(
             'messages', 'Messages in successfully executed transactions', ['msg_type'])
@@ -138,21 +146,37 @@ class ChainMimicker():
 
     def run(self):
         """
-        Start the metrics server (if enabled) and follow new blocks.
+        Start the HTTP server (if metrics or health are enabled) and follow new blocks.
         """
         if self.config['prometheus']['enable']:
             self.stale_balances = set(self.signers)
             self.update_balances()
-            threading.Thread(target=self.start_metrics_server,
+        if self.config['prometheus']['enable'] or self.config['health']['enable']:
+            threading.Thread(target=self.start_http_server,
                              daemon=True).start()
         asyncio.run(self.monitor_block())
 
-    def start_metrics_server(self):
+    def start_http_server(self):
         """
-        Run prometheus metrics server
+        Run the HTTP server for /health and Prometheus metrics.
         """
-        start_http_server(self.config['prometheus']['port'],
-                          addr=self.config['prometheus'].get('addr', '127.0.0.1'))
+        app = http_server.make_app(
+            self.health if self.config['health']['enable'] else None,
+            metrics_enabled=self.config['prometheus']['enable'])
+        http_server.serve(app, self.config['prometheus']['addr'],
+                          self.config['prometheus']['port'])
+
+    def health(self):
+        """
+        Healthy while a follower block was handled within health.max_block_age
+        seconds. Returns (healthy, details).
+        """
+        age = time.monotonic() - self.last_block_time
+        return age <= self.config['health']['max_block_age'], {
+            'seconds_since_block': round(age, 1),
+            'follower_height': self.follower_height,
+            'last_leader_height': self.last_leader_height,
+        }
 
     def broadcast(self, signer: str, msgs: list, height: int):
         """
@@ -289,6 +313,7 @@ class ChainMimicker():
         if it has not been mimicked yet.
         """
         height, txs, tx_results = event
+        self.last_block_time = time.monotonic()
         self.follower_height = height
         self.resolve_transactions(height, txs, tx_results)
         if self.config['prometheus']['enable']:
