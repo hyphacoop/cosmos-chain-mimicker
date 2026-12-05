@@ -1,7 +1,7 @@
 # mimicker: mimics transaction types from Cosmos Hub mainnet onto the hub testnet.
 # Source: https://github.com/hyphacoop/cosmos-chain-mimicker
-# Site:   https://mimicker.stg.earthball.xyz (/health and Prometheus metrics)
-# DNS:    mimicker.stg.earthball.xyz A 140.235.159.9, AAAA 2602:2a0:0:5::10 (staging Traefik).
+# Site:   https://mimicker.polypore.xyz (/health and Prometheus metrics)
+# DNS:    mimicker.polypore.xyz A 140.235.159.9, AAAA 2602:2a0:0:5::10 (staging Traefik).
 #
 # Signer mnemonics come from the Secret `mimicker-signers`. It is created manually and is
 # NOT part of this manifest; never commit mnemonics. Create it before the first sync:
@@ -163,10 +163,10 @@ metadata:
 spec:
   tls:
     - hosts:
-        - mimicker.stg.earthball.xyz
+        - mimicker.polypore.xyz
       secretName: mimicker-tls
   rules:
-    - host: mimicker.stg.earthball.xyz
+    - host: mimicker.polypore.xyz
       http:
         paths:
           # Every path other than /health serves Prometheus metrics, including signer
