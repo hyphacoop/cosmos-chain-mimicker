@@ -1,0 +1,180 @@
+# mimicker: mimics transaction types from Cosmos Hub mainnet onto the hub testnet.
+# Source: https://github.com/hyphacoop/cosmos-chain-mimicker
+# Site:   https://mimicker.stg.earthball.xyz (/health and Prometheus metrics)
+# DNS:    mimicker.stg.earthball.xyz A 140.235.159.9, AAAA 2602:2a0:0:5::10 (staging Traefik).
+#
+# Signer mnemonics come from the Secret `mimicker-signers`. It is created manually and is
+# NOT part of this manifest; never commit mnemonics. Create it before the first sync:
+#   kubectl -n cosmos create secret generic mimicker-signers \
+#     --from-file=signer1.mnemonic=keys/signer1.mnemonic \
+#     --from-file=signer2.mnemonic=keys/signer2.mnemonic \
+#     --from-file=signer3.mnemonic=keys/signer3.mnemonic
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimicker
+  namespace: cosmos
+data:
+  # Mounted at /etc/mimicker/config.toml. Settings are documented in the app's README.
+  # Config and signers are read once at startup. Restart the pod after changing them:
+  #   kubectl -n cosmos rollout restart deployment/mimicker
+  config.toml: |
+    [leader]
+    # CometBFT RPC of the chain whose transactions are mimicked
+    rpc = "https://rpc.sentry-01.cosmoshub-4.polypore.xyz"
+
+    [follower]
+    # CometBFT RPC of the target chain (used for the NewBlock websocket)
+    rpc = "https://rpc.provider-sentry-02.hub-testnet.polypore.xyz"
+    # REST (LCD) API of the target chain (used for queries and broadcasting)
+    api = "https://rest.provider-sentry-02.hub-testnet.polypore.xyz"
+    chain_id = "provider"
+    prefix = "cosmos"
+    denom = "uatom"
+    gas_price = 0.005
+    gas_limit = 1000000
+    # One file per key in the mimicker-signers Secret
+    signers = [
+      "/etc/mimicker/keys/signer1.mnemonic",
+      "/etc/mimicker/keys/signer2.mnemonic",
+      "/etc/mimicker/keys/signer3.mnemonic"
+    ]
+
+    # Optional: required to mimic MsgTransfer
+    [ibc]
+    recipient = "cosmos1vltc78wwge9222kpyvge8hkkdp3yhm57g9pqps"
+    channel = "channel-608"
+
+    # Optional: required to mimic MsgExecuteContract
+    [wasm]
+    contract = "cosmos14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9s4hmalr"
+    command = '{"increment": {}}'
+
+    # Optional: required to mimic MsgExec
+    # "<grantee address>" = "<granter address>"
+    [authz]
+
+    [prometheus]
+    enable = true
+    port = 8000
+    addr = "0.0.0.0"
+
+    # Backs the /health probes: 503 if no follower block was handled for max_block_age seconds
+    [health]
+    enable = true
+    max_block_age = 120
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mimicker
+  namespace: cosmos
+spec:
+  # Exactly one pod: two pods signing with the same accounts collide on account
+  # sequence numbers. Recreate stops the old pod before starting the new one.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mimicker
+  template:
+    metadata:
+      labels:
+        app: mimicker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000    # the app user from the Dockerfile
+        runAsGroup: 1000
+        fsGroup: 1000      # makes the mounted mnemonics readable by the app
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Published by GitHub Actions in cosmos-chain-mimicker. Release tags drop the "v":
+          # git tag v1.0.1 publishes 1.0.1. Manual runs publish sha-<short sha>.
+          image: ghcr.io/hyphacoop/cosmos-chain-mimicker:1.0.1
+          ports:
+            - name: http
+              containerPort: 8000
+          volumeMounts:
+            - name: config
+              mountPath: /etc/mimicker   # the image reads /etc/mimicker/config.toml
+              readOnly: true
+            - name: signers
+              mountPath: /etc/mimicker/keys
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+      volumes:
+        - name: config
+          configMap:
+            name: mimicker
+        - name: signers
+          secret:
+            secretName: mimicker-signers
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimicker
+  namespace: cosmos
+spec:
+  selector:
+    app: mimicker
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mimicker
+  namespace: cosmos
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    # ECDSA P-384 certificate key (cert-manager default is RSA 2048)
+    cert-manager.io/private-key-algorithm: ECDSA
+    cert-manager.io/private-key-size: "384"
+spec:
+  tls:
+    - hosts:
+        - mimicker.stg.earthball.xyz
+      secretName: mimicker-tls
+  rules:
+    - host: mimicker.stg.earthball.xyz
+      http:
+        paths:
+          # Every path other than /health serves Prometheus metrics, including signer
+          # addresses and balances. Narrow this to /health if metrics shouldn't be public.
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mimicker
+                port:
+                  number: 80
